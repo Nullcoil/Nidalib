@@ -7,8 +7,9 @@ package net.nullcoil.nidalib.climbing;
  *
  * <p>Nothing else is needed. Nidalib swaps in {@link WallClimberNavigation} and
  * {@link WallClimberMoveControl}, syncs which face it's on, turns off gravity while it's on a
- * wall or ceiling, turns the model and hitbox so that face is its floor, lets go when it's
- * stuck, and never gives it fall damage. Its state is at {@link WallClimbing#get}.
+ * wall or ceiling, turns the model so that face is its floor, gives it an {@link OrientedBox}
+ * hitbox that tilts and turns with the model (collision, hits, suffocation by volume), lets go
+ * when it's stuck, and never gives it fall damage. Its state is at {@link WallClimbing#get}.
  */
 public interface WallClimber {
     default ClimbSettings getClimbSettings() {

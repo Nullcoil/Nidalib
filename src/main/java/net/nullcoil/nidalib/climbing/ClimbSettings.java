@@ -17,9 +17,12 @@ import java.util.Set;
  * @param speedFactor climbing speed as a share of its movement speed attribute (blocks per tick)
  * @param pathCost    extra path cost per climbing spot, so it prefers floors when the climb isn't shorter (0 = no preference)
  * @param stuckTicks  how long it can try to move on a wall or ceiling without getting anywhere before it lets go (0 = never)
- * @param tilt        whether the model leans to follow uneven ground (steps, slopes, edges) on whatever face it's on
+ * @param tilt        whether the model (and its box) leans to follow uneven ground (steps, slopes, edges) on whatever face it's on
+ * @param turnBox     whether its box turns with it (yaw) as well as tilting; off, the box only tilts onto its surface and the ground
+ * @param suffocationFill share of its box's volume (0 to 1) that has to be inside suffocating blocks before it suffocates
  */
-public record ClimbSettings(Set<Direction> faces, double speedFactor, float pathCost, int stuckTicks, boolean tilt) {
+public record ClimbSettings(Set<Direction> faces, double speedFactor, float pathCost, int stuckTicks, boolean tilt,
+                            boolean turnBox, double suffocationFill) {
     /** Walls only, half its walking speed: like a spider. */
     public static final ClimbSettings WALLS = builder().build();
     /** Walls and ceilings, half its walking speed. */
@@ -48,6 +51,8 @@ public record ClimbSettings(Set<Direction> faces, double speedFactor, float path
         private float pathCost = 0.0F;
         private int stuckTicks = 40;
         private boolean tilt = true;
+        private boolean turnBox = true;
+        private double suffocationFill = 0.5;
 
         private Builder() {
         }
@@ -88,13 +93,28 @@ public record ClimbSettings(Set<Direction> faces, double speedFactor, float path
             return this;
         }
 
+        /** Turn its box with it as it turns (default on). Off, the box only tilts. */
+        public Builder turnBox(boolean turnBox) {
+            this.turnBox = turnBox;
+            return this;
+        }
+
+        /**
+         * Share of its box's volume that has to be inside suffocating blocks before it suffocates
+         * (default 0.5: more than half). Vanilla's rule is any block at its eyes.
+         */
+        public Builder suffocationFill(double suffocationFill) {
+            this.suffocationFill = suffocationFill;
+            return this;
+        }
+
         public ClimbSettings build() {
             EnumSet<Direction> faces = EnumSet.noneOf(Direction.class);
             if (this.walls) {
                 for (Direction d : Direction.Plane.HORIZONTAL) faces.add(d);
             }
             if (this.ceilings) faces.add(Direction.UP);
-            return new ClimbSettings(faces, this.speedFactor, this.pathCost, this.stuckTicks, this.tilt);
+            return new ClimbSettings(faces, this.speedFactor, this.pathCost, this.stuckTicks, this.tilt, this.turnBox, this.suffocationFill);
         }
     }
 }

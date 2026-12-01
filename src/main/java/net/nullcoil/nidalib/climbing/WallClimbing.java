@@ -1,11 +1,14 @@
 package net.nullcoil.nidalib.climbing;
 
+import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.network.syncher.EntityDataAccessor;
 import net.minecraft.network.syncher.SynchedEntityData;
 import net.minecraft.util.Mth;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.Mob;
+import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
 import net.minecraft.world.phys.shapes.VoxelShape;
@@ -19,19 +22,21 @@ import java.util.List;
 
 /**
  * Climbing state for one mob that can climb (see {@link WallClimbers}): which block face it's standing on (synced to
- * clients), how it picks a new one, its adaptive box, and (client side) the smoothed, tilted model rotation.
+ * clients), how it picks a new one, its oriented box, and (client side) the smoothed, tilted model rotation.
  *
  * <p>The "surface" is the direction from the mob to the face it stands on: {@code DOWN} is the
  * floor (normal walking), {@code NORTH} a wall to its north, {@code UP} a ceiling.
  *
- * <p><b>Adaptive box.</b> Collision has to be an axis-aligned box, so its box is the smallest
- * axis-aligned box around its normal box turned onto its surface and pitched by the ground
- * under it ({@link #getTargetExtents}); yaw and sideways lean are left out. Pitched, that box
- * is bigger than the normal one. Every tick its box changes toward that size by at
- * most {@link #MORPH} per axis: shrinking always happens (the smaller box sits inside the old
- * one), growing only where the bigger box fits, so it never pushes itself into a block. Switching
- * surfaces doesn't touch the box at all. The size is synced to clients, so both sides collide
- * with the same box.
+ * <p><b>Oriented box.</b> It collides, gets hit and suffocates with an {@link OrientedBox}: its
+ * normal box (width × height × width) turned the way its model is drawn: onto its surface,
+ * leaned with the ground under it, and (if {@link ClimbSettings#turnBox}) turned to face its way.
+ * That turn is synced to clients, so both sides collide the same. {@code getBoundingBox()} is the
+ * smallest axis-aligned box around it, which vanilla keeps for everything cheap.
+ *
+ * <p>The box turns toward the model's rotation every tick, at most {@link #BOX_TURN} degrees,
+ * keeping the side against its surface where it is. A turn that would swing it into a block is
+ * pushed back out (a little) or, failing that, made smaller; one that can't be made at all waits.
+ * So the box never turns into a block, and the model is free to lead it.
  *
  * <p>Its yaw ({@code yRot}, {@code yBodyRot}, {@code yHeadRot}) is measured in the surface's own
  * frame while it's climbing: the renderer first turns the model so its feet face the surface,
@@ -40,8 +45,6 @@ import java.util.List;
 public class WallClimbing {
     /** How far from a face it can be and still grab it. */
     private static final double REACH = 0.3;
-    /** Probes are shrunk this much at the edges, so blocks it only grazes don't count. */
-    private static final double EDGE = 0.01;
     /** How directly it has to be heading into another face to step onto it (cosine). */
     private static final double STEP_ONTO = 0.5;
     /** Ticks it keeps holding on after losing its face, while following a path (edges, outer corners). */
@@ -55,10 +58,16 @@ public class WallClimbing {
     /** Share of the way the model turns toward its target rotation each tick (client). */
     private static final float TURN = 0.35F;
 
-    /** Box: most each side length changes per tick (blocks). */
-    private static final double MORPH = 0.1;
-    /** Box: changes smaller than this aren't worth a resync. */
-    private static final double MORPH_EPSILON = 1.0E-3;
+    /** Box: most it turns per tick (degrees). */
+    private static final float BOX_TURN = 30.0F;
+    /** Box: shares of a turn tried, biggest first, when the whole turn doesn't fit. */
+    private static final float[] BOX_TURN_TRIES = {1.0F, 0.5F, 0.25F};
+    /** Box: turns smaller than this (1 - |cos half angle|) aren't worth a resync. */
+    private static final float BOX_TURN_EPSILON = 1.0E-6F;
+    /** Box: furthest it gets pushed to make room for a turn (blocks). */
+    private static final double BOX_MAX_PUSH = 0.3;
+    /** Suffocation: its box is sampled at this many points per side. */
+    private static final int SUFFOCATION_SAMPLES = 8;
 
     /** Head: degrees per tick it turns toward what it's looking at (vanilla's default). */
     private static final float HEAD_TURN = 10.0F;
@@ -74,7 +83,7 @@ public class WallClimbing {
 
     private final Mob mob;
     private final EntityDataAccessor<Byte> surfaceData;
-    private final EntityDataAccessor<Float> sizeX, sizeY, sizeZ;
+    private final EntityDataAccessor<Float> rotX, rotY, rotZ, rotW;
 
     // Server
     private boolean touching = true;
@@ -97,12 +106,14 @@ public class WallClimbing {
 
     /** Made by Nidalib for each mob that can climb; get it with {@link #get}. */
     public WallClimbing(Mob mob, EntityDataAccessor<Byte> surfaceData,
-                        EntityDataAccessor<Float> sizeX, EntityDataAccessor<Float> sizeY, EntityDataAccessor<Float> sizeZ) {
+                        EntityDataAccessor<Float> rotX, EntityDataAccessor<Float> rotY,
+                        EntityDataAccessor<Float> rotZ, EntityDataAccessor<Float> rotW) {
         this.mob = mob;
         this.surfaceData = surfaceData;
-        this.sizeX = sizeX;
-        this.sizeY = sizeY;
-        this.sizeZ = sizeZ;
+        this.rotX = rotX;
+        this.rotY = rotY;
+        this.rotZ = rotZ;
+        this.rotW = rotW;
     }
 
     /** The climbing state of this entity, or null if it can't climb. */
@@ -130,9 +141,9 @@ public class WallClimbing {
         return entityData != null ? Direction.from3DDataValue(entityData.get(this.surfaceData) & 7) : Direction.DOWN;
     }
 
-    /** Whether this is one of the synced values that shape its box (surface or size). */
+    /** Whether this is one of the synced values that shape its box (surface or box rotation). */
     public boolean isSurfaceData(EntityDataAccessor<?> accessor) {
-        return accessor == this.surfaceData || accessor == this.sizeX || accessor == this.sizeY || accessor == this.sizeZ;
+        return accessor == this.surfaceData || accessor == this.rotX || accessor == this.rotY || accessor == this.rotZ || accessor == this.rotW;
     }
 
     /** On a wall or ceiling (not the floor). */
@@ -163,31 +174,54 @@ public class WallClimbing {
 
     // ---------------------------------------------------------------- box
 
-    /** Whether its box has been sized yet (until then it's vanilla's). */
-    public boolean hasAdaptiveBox() {
-        SynchedEntityData entityData = this.mob.getEntityData();
-        return entityData != null && entityData.get(this.sizeX) > 0.0F;
+    /** Whether its box is the oriented one yet (not while it's being constructed, before synced data exists). */
+    public boolean hasOrientedBox() {
+        return this.mob.getEntityData() != null;
     }
 
-    /** Size of its box right now. */
+    /** How its box is turned right now (synced). Unturned, it's vanilla's box. */
+    public Quaternionf getBoxRotation() {
+        SynchedEntityData d = this.mob.getEntityData();
+        if (d == null) return new Quaternionf();
+        float x = d.get(this.rotX), y = d.get(this.rotY), z = d.get(this.rotZ), w = d.get(this.rotW);
+        if (x * x + y * y + z * z + w * w < 1.0E-6F) return new Quaternionf();
+        return new Quaternionf(x, y, z, w).normalize();
+    }
+
+    private void setBoxRotation(Quaternionf q) {
+        SynchedEntityData d = this.mob.getEntityData();
+        d.set(this.rotX, q.x);
+        d.set(this.rotY, q.y);
+        d.set(this.rotZ, q.z);
+        d.set(this.rotW, q.w);
+    }
+
+    /** Its box's own x, y, z directions in the world for this rotation. */
+    private static Vec3[] axesOf(Quaternionf q) {
+        Vector3f x = q.transform(new Vector3f(1.0F, 0.0F, 0.0F));
+        Vector3f y = q.transform(new Vector3f(0.0F, 1.0F, 0.0F));
+        Vector3f z = q.transform(new Vector3f(0.0F, 0.0F, 1.0F));
+        return new Vec3[]{new Vec3(x.x, x.y, x.z), new Vec3(y.x, y.y, y.z), new Vec3(z.x, z.y, z.z)};
+    }
+
+    /** Its oriented box with its feet (the bottom centre of the box around it) at {@code pos}. */
+    public OrientedBox getOrientedBox(Vec3 pos) {
+        return this.orientedBoxAt(pos, axesOf(this.getBoxRotation()));
+    }
+
+    private OrientedBox orientedBoxAt(Vec3 pos, Vec3[] axes) {
+        double hw = this.mob.getBbWidth() / 2, hh = this.mob.getBbHeight() / 2;
+        Vec3 r = OrientedBox.enclosingHalf(axes, hw, hh, hw);
+        return new OrientedBox(pos.add(0.0, r.y, 0.0), axes, hw, hh, hw);
+    }
+
+    /** Size of the axis-aligned box around its oriented box right now. */
     public Vec3 getExtents() {
-        if (!this.hasAdaptiveBox()) return this.normalExtents();
-        SynchedEntityData d = this.mob.getEntityData();
-        return new Vec3(d.get(this.sizeX), d.get(this.sizeY), d.get(this.sizeZ));
+        double hw = this.mob.getBbWidth() / 2, hh = this.mob.getBbHeight() / 2;
+        return OrientedBox.enclosingHalf(axesOf(this.getBoxRotation()), hw, hh, hw).scale(2.0);
     }
 
-    private Vec3 normalExtents() {
-        return new Vec3(this.mob.getBbWidth(), this.mob.getBbHeight(), this.mob.getBbWidth());
-    }
-
-    private void setExtents(Vec3 e) {
-        SynchedEntityData d = this.mob.getEntityData();
-        d.set(this.sizeX, (float) e.x);
-        d.set(this.sizeY, (float) e.y);
-        d.set(this.sizeZ, (float) e.z);
-    }
-
-    /** Its box at this position (bottom center, as always). */
+    /** The axis-aligned box around its oriented box at this position (bottom centre, as always). */
     public AABB makeBoundingBox(Vec3 pos) {
         Vec3 e = this.getExtents();
         return new AABB(pos.x - e.x / 2, pos.y, pos.z - e.z / 2, pos.x + e.x / 2, pos.y + e.y, pos.z + e.z / 2);
@@ -200,182 +234,183 @@ public class WallClimbing {
     }
 
     /**
-     * The size it's growing or shrinking toward: its normal box turned onto its surface, then
-     * pitched by the ground under it (nose up or down along the way it faces), and the smallest
-     * axis-aligned box around that. Only pitch counts: turning (yaw) and leaning sideways (roll)
-     * don't change the box, so it doesn't swell every time it turns. Flat, it's exactly its
-     * normal box turned onto the surface (on a wall: width along it, width up it, height out).
-     *
-     * <p>Pitched by θ, its depth out from the surface becomes {@code h cos θ + w sin θ} and its
-     * length along the way it faces {@code w cos θ + h sin θ}. Its facing is rounded to whichever
-     * of the surface's two axes it's closer to; the other keeps its width.
+     * Where its box is heading: the model's whole rotation (onto its surface, leaned with the
+     * ground, then the body's yaw, which the renderer adds on top), so box and model match.
      */
-    public Vec3 getTargetExtents() {
+    private Quaternionf targetBoxRotation() {
         Direction s = this.getSurface();
-        Vec3 up = this.getUp();
-        Vec3 n = this.groundNormal(s);
-        Vec3 fwd = forward(s, this.mob.yBodyRot);
-
-        double w = this.mob.getBbWidth();
-        double h = this.mob.getBbHeight();
-        double pitch = Math.atan2(Math.abs(n.dot(fwd)), Math.max(n.dot(up), 0.0));
-        double sin = Math.sin(pitch);
-        double cos = Math.cos(pitch);
-        double depth = h * cos + w * sin;
-        double length = w * cos + h * sin;
-
-        Direction.Axis a = s.getAxis();
-        Direction.Axis[] t = tangents(a);
-        boolean facesFirst = Math.abs(fwd.get(t[0])) >= Math.abs(fwd.get(t[1]));
-        Vec3 size = along(a, depth)
-                .add(along(t[0], facesFirst ? length : w))
-                .add(along(t[1], facesFirst ? w : length));
-        return size;
+        Quaternionf q = modelRotation(s, this.getUp(), this.groundNormal(s), new Quaternionf());
+        if (this.getSettings().turnBox()) q.mul(new Quaternionf().rotationY(-this.mob.yBodyRot * Mth.DEG_TO_RAD));
+        return q;
     }
 
     /**
-     * Server, every tick: moves its box's size toward {@link #getTargetExtents}, at most
-     * {@link #MORPH} per axis. The side against its surface stays put; across the surface it
-     * stays centered if it can, else it grows away from whatever's in the way. Anything that
-     * would grow into a block doesn't grow (that axis waits); shrinking always happens.
+     * Server, every tick: turns its box toward {@link #targetBoxRotation}, at most
+     * {@link #BOX_TURN} degrees. If the whole turn doesn't fit, it tries half, then a quarter;
+     * if none fits, the box waits (the model still turns, so it can lead the box for a moment).
      */
-    private void morphBox() {
-        Vec3 current = this.getExtents();
-        Vec3 target = this.getTargetExtents();
-        Vec3 next = new Vec3(
-                current.x + Mth.clamp(target.x - current.x, -MORPH, MORPH),
-                current.y + Mth.clamp(target.y - current.y, -MORPH, MORPH),
-                current.z + Mth.clamp(target.z - current.z, -MORPH, MORPH));
-        if (this.hasAdaptiveBox() && next.distanceToSqr(current) < MORPH_EPSILON * MORPH_EPSILON) return;
+    private void turnBox() {
+        Quaternionf current = this.getBoxRotation();
+        Quaternionf target = nearestSame(current, this.targetBoxRotation());
+        float dot = Math.abs(current.x * target.x + current.y * target.y + current.z * target.z + current.w * target.w);
+        if (dot > 1.0F - BOX_TURN_EPSILON) return;
 
-        // Try it all, then each growing axis on its own, then just the shrinking
-        Vec3 shrinkOnly = new Vec3(Math.min(next.x, current.x), Math.min(next.y, current.y), Math.min(next.z, current.z));
-        Vec3[] tries = {
-                next,
-                new Vec3(next.x, shrinkOnly.y, shrinkOnly.z),
-                new Vec3(shrinkOnly.x, next.y, shrinkOnly.z),
-                new Vec3(shrinkOnly.x, shrinkOnly.y, next.z),
-        };
-        Vec3 bestSize = null;
-        AABB bestBox = null;
-        for (Vec3 size : tries) {
-            AABB box = this.place(size);
-            if (box != null) {
-                bestSize = size;
-                bestBox = box;
-                break;
+        float angle = 2.0F * (float) Math.acos(Math.min(dot, 1.0F)) * Mth.RAD_TO_DEG;
+        float step = Math.min(1.0F, BOX_TURN / angle);
+        for (float share : BOX_TURN_TRIES) {
+            Quaternionf q = new Quaternionf(current).slerp(target, step * share).normalize();
+            Vec3 pos = this.placeTurned(q);
+            if (pos != null) {
+                this.setBoxRotation(q);
+                this.mob.setPos(pos);
+                return;
             }
         }
-        if (bestBox == null) {
-            bestSize = shrinkOnly;
-            bestBox = this.placed(shrinkOnly, this.surfaceAnchors(0, 0));
-        }
-        if (this.hasAdaptiveBox() && bestSize.distanceToSqr(current) < MORPH_EPSILON * MORPH_EPSILON) return;
-        this.setExtents(bestSize);
-        this.mob.setPos(bottomCenter(bestBox));
     }
 
-    /** A box of this size against its surface that fits, trying centered first, or null. */
-    private @Nullable AABB place(Vec3 size) {
-        int[] order = {0, -1, 1};
-        for (int a : order) {
-            for (int b : order) {
-                AABB box = this.placed(size, this.surfaceAnchors(a, b));
-                if (this.fits(box)) return box;
+    /**
+     * Its box is square across (width × height × width), so it's the same box after a quarter
+     * turn about its own up, or turned end over end: of the 8 rotations that give the box
+     * {@code target} gives, the one nearest {@code current}. So turning round, or going from
+     * floor to ceiling, doesn't swing the box at all.
+     */
+    private static Quaternionf nearestSame(Quaternionf current, Quaternionf target) {
+        Quaternionf best = target;
+        float bestDot = -1.0F;
+        for (int flip = 0; flip < 2; flip++) {
+            for (int quarter = 0; quarter < 4; quarter++) {
+                Quaternionf q = new Quaternionf(target).mul(new Quaternionf().rotationX(flip * Mth.PI)).mul(new Quaternionf().rotationY(quarter * Mth.HALF_PI));
+                float dot = Math.abs(current.x * q.x + current.y * q.y + current.z * q.z + current.w * q.w);
+                if (dot > bestDot) {
+                    best = q;
+                    bestDot = dot;
+                }
             }
+        }
+        return best;
+    }
+
+    /**
+     * Where its feet go if its box turns to {@code q}: the side against its surface stays where
+     * it is, the rest stays centred; then, if that's in a block, pushed out (no further than
+     * {@link #BOX_MAX_PUSH}). Null if it doesn't fit.
+     */
+    private @Nullable Vec3 placeTurned(Quaternionf q) {
+        Vec3[] axes = axesOf(q);
+        double hw = this.mob.getBbWidth() / 2, hh = this.mob.getBbHeight() / 2;
+        Vec3 r = OrientedBox.enclosingHalf(axes, hw, hh, hw);
+        AABB old = this.mob.getBoundingBox();
+        Direction s = this.getSurface();
+        Direction.Axis[] all = Direction.Axis.values();
+        double[] c = new double[3];
+        for (int i = 0; i < 3; i++) {
+            Direction.Axis axis = all[i];
+            double radius = r.get(axis);
+            if (axis == s.getAxis()) {
+                c[i] = s.getAxisDirection() == Direction.AxisDirection.POSITIVE ? old.max(axis) - radius : old.min(axis) + radius;
+            } else {
+                c[i] = (old.min(axis) + old.max(axis)) / 2;
+            }
+        }
+        OrientedBox box = new OrientedBox(new Vec3(c[0], c[1], c[2]), axes, hw, hh, hw);
+
+        Vec3 push = Vec3.ZERO;
+        for (int i = 0; i < 4; i++) {
+            Vec3 deepest = null;
+            for (AABB solid : this.blockBoxes(box.enclosing())) {
+                Vec3 out = box.pushOut(solid);
+                if (out != null && (deepest == null || out.lengthSqr() > deepest.lengthSqr())) deepest = out;
+            }
+            if (deepest == null) {
+                Vec3 center = box.center();
+                return new Vec3(center.x, center.y - r.y, center.z);
+            }
+            push = push.add(deepest);
+            if (push.lengthSqr() > BOX_MAX_PUSH * BOX_MAX_PUSH) return null;
+            box = box.move(deepest);
         }
         return null;
     }
 
-    /** Anchors: the surface's side on its axis; {@code a} and {@code b} (-1 min, 0 centered, 1 max) on the other two. */
-    private int[] surfaceAnchors(int a, int b) {
-        Direction s = this.getSurface();
-        Direction.Axis[] t = tangents(s.getAxis());
-        int[] anchors = new int[3];
-        anchors[s.getAxis().ordinal()] = s.getAxisDirection() == Direction.AxisDirection.POSITIVE ? 1 : -1;
-        anchors[t[0].ordinal()] = a;
-        anchors[t[1].ordinal()] = b;
-        return anchors;
-    }
-
-    /**
-     * A box of this size placed against the current one: on each axis it keeps the side given in
-     * {@code anchors} (indexed by axis ordinal: -1 = min side, 1 = max side, 0 = centered).
-     */
-    private AABB placed(Vec3 size, int[] anchors) {
-        AABB old = this.mob.getBoundingBox();
-        double[] min = new double[3];
-        double[] max = new double[3];
-        Direction.Axis[] axes = Direction.Axis.values();
-        for (int i = 0; i < 3; i++) {
-            Direction.Axis axis = axes[i];
-            double extent = size.get(axis);
-            if (anchors[i] > 0) {
-                max[i] = old.max(axis);
-                min[i] = max[i] - extent;
-            } else if (anchors[i] < 0) {
-                min[i] = old.min(axis);
-                max[i] = min[i] + extent;
-            } else {
-                double center = (old.min(axis) + old.max(axis)) / 2;
-                min[i] = center - extent / 2;
-                max[i] = center + extent / 2;
-            }
+    /** The collision boxes of the blocks in this area (world coordinates). */
+    private List<AABB> blockBoxes(AABB area) {
+        List<AABB> boxes = new ArrayList<>();
+        for (VoxelShape shape : this.mob.level().getBlockCollisions(this.mob, area.inflate(1.0E-3))) {
+            boxes.addAll(shape.toAabbs());
         }
-        return new AABB(min[0], min[1], min[2], max[0], max[1], max[2]);
-    }
-
-    private boolean fits(AABB box) {
-        return this.mob.level().noCollision(this.mob, box.deflate(1.0E-5));
-    }
-
-    private static Vec3 bottomCenter(AABB box) {
-        return new Vec3((box.minX + box.maxX) / 2, box.minY, (box.minZ + box.maxZ) / 2);
+        return boxes;
     }
 
     /**
-     * Where its eyes are when it stands at {@code pos} (bottom center of its box): out from the
-     * middle of its box along its "up", by as much as vanilla's are above the middle of its
-     * normal box, but always inside the box, so its eyes are never in a block unless its box is.
-     * Used for everything that asks for its eye position (looking, line of sight, suffocation).
+     * Replaces vanilla's {@code Entity.collide}: how far it can actually move this tick, with its
+     * oriented box against blocks and solid entities (boats, shulkers). On the floor it steps up
+     * like vanilla does: if a step lets it go further sideways, it takes the step.
+     */
+    public Vec3 collide(Vec3 movement) {
+        if (movement.lengthSqr() == 0.0) return movement;
+        OrientedBox box = this.getOrientedBox(this.mob.position());
+        float stepHeight = this.mob.maxUpStep();
+        AABB area = box.enclosing().expandTowards(movement).expandTowards(0.0, Math.max(stepHeight, 0.0F), 0.0);
+        List<AABB> solids = this.blockBoxes(area);
+        for (VoxelShape shape : this.mob.level().getEntityCollisions(this.mob, area)) solids.addAll(shape.toAabbs());
+
+        Vec3 moved = box.collide(movement, solids);
+        boolean blockedSideways = moved.x != movement.x || moved.z != movement.z;
+        boolean landing = moved.y != movement.y && movement.y < 0.0;
+        if (stepHeight > 0.0F && blockedSideways && (this.mob.onGround() || landing) && this.getSurface() == Direction.DOWN) {
+            double up = box.collideAlong(Direction.Axis.Y, stepHeight, solids);
+            OrientedBox raised = box.move(new Vec3(0.0, up, 0.0));
+            Vec3 across = raised.collide(new Vec3(movement.x, 0.0, movement.z), solids);
+            double down = raised.move(across).collideAlong(Direction.Axis.Y, -up + Math.min(movement.y, 0.0), solids);
+            Vec3 stepped = new Vec3(across.x, up + down, across.z);
+            if (stepped.x * stepped.x + stepped.z * stepped.z > moved.x * moved.x + moved.z * moved.z + 1.0E-7) return stepped;
+        }
+        return moved;
+    }
+
+    /**
+     * Where its eyes are when it stands at {@code pos}: out from the middle of its oriented box
+     * along the box's own height axis (whichever way of it points away from its surface; the box
+     * may be stored end over end, see {@link #nearestSame}), by as much as vanilla's are above
+     * the middle of its normal box. On flat ground that's exactly vanilla's; always inside the box.
      */
     public Vec3 getEyePosition(Vec3 pos) {
-        Vec3 e = this.getExtents();
-        Vec3 up = this.getUp();
-        double depth = Math.abs(up.x) * e.x + Math.abs(up.y) * e.y + Math.abs(up.z) * e.z;
-        double lift = Mth.clamp(this.mob.getEyeHeight() - this.mob.getBbHeight() / 2, -depth * 0.4, depth * 0.4);
-        return pos.add(0.0, e.y / 2, 0.0).add(up.scale(lift));
+        OrientedBox box = this.getOrientedBox(pos);
+        Vec3 boxUp = box.axis(1);
+        if (boxUp.dot(this.getUp()) < 0.0) boxUp = boxUp.scale(-1.0);
+        double h = this.mob.getBbHeight();
+        double lift = Mth.clamp(this.mob.getEyeHeight() - h / 2, -h * 0.4, h * 0.4);
+        return box.center().add(boxUp.scale(lift));
     }
 
     /**
-     * Vanilla's suffocation check, turned: a flat square 0.8 × its box's narrower side across,
-     * at its eyes, lying flat to the face it's on. It sits inside its box, so it only finds a
-     * block when the box itself is in one (crushed, a block placed on it).
+     * Replaces vanilla's suffocation check: it suffocates once more than
+     * {@link ClimbSettings#suffocationFill} of its box's volume is inside suffocating blocks
+     * (crushed, buried, a block placed on it), rather than whenever a block touches its eyes.
      */
-    public AABB getInWallCheckBox(Vec3 eye) {
-        Vec3 e = this.getExtents();
-        double thin = 1.0E-6;
-        return switch (this.getSurface().getAxis()) {
-            case Y -> {
-                double f = Math.min(e.x, e.z) * 0.8;
-                yield AABB.ofSize(eye, f, thin, f);
+    public boolean isSuffocating() {
+        OrientedBox box = this.getOrientedBox(this.mob.position());
+        AABB area = box.enclosing();
+        Level level = this.mob.level();
+        List<AABB> solids = new ArrayList<>();
+        for (BlockPos pos : BlockPos.betweenClosed(BlockPos.containing(area.minX, area.minY, area.minZ), BlockPos.containing(area.maxX, area.maxY, area.maxZ))) {
+            BlockState state = level.getBlockState(pos);
+            if (state.isAir() || !state.isSuffocating(level, pos)) continue;
+            for (AABB part : state.getCollisionShape(level, pos).toAabbs()) {
+                solids.add(part.move(pos.getX(), pos.getY(), pos.getZ()));
             }
-            case Z -> {
-                double f = Math.min(e.x, e.y) * 0.8;
-                yield AABB.ofSize(eye, f, f, thin);
-            }
-            case X -> {
-                double f = Math.min(e.y, e.z) * 0.8;
-                yield AABB.ofSize(eye, thin, f, f);
-            }
-        };
+        }
+        if (solids.isEmpty()) return false;
+        return box.fillFraction(solids, SUFFOCATION_SAMPLES) > this.getSettings().suffocationFill();
     }
 
-    /** Loading: put it back on the face and at the size it was saved with, as it was (no turning, no moving). */
-    public void restore(Direction surface, @Nullable Vec3 size) {
+    /** Loading: put it back on the face and with the box turn it was saved with, as it was (no moving). */
+    public void restore(Direction surface, @Nullable Quaternionf rotation) {
         if (surface != Direction.DOWN && !this.getSettings().canClimbOn(surface)) surface = Direction.DOWN;
         this.mob.getEntityData().set(this.surfaceData, (byte) surface.get3DDataValue());
-        if (size != null && size.x > 0 && size.y > 0 && size.z > 0) this.setExtents(size);
+        if (rotation != null && rotation.x * rotation.x + rotation.y * rotation.y + rotation.z * rotation.z + rotation.w * rotation.w > 1.0E-6F) {
+            this.setBoxRotation(rotation.normalize());
+        }
     }
 
     private void setSurface(Direction surface) {
@@ -412,12 +447,12 @@ public class WallClimbing {
         Direction current = this.getSurface();
         EnumSet<Direction> contacts = this.grabCooldown > 0 ? EnumSet.noneOf(Direction.class) : this.findContacts();
         Direction next = this.choose(current, contacts, want);
-        // The box doesn't change on a switch (it reshapes gradually below), so every switch works
+        // The box doesn't change on a switch (it turns gradually below), so every switch works
         if (next != current) this.setSurface(next);
 
         this.touching = next == Direction.DOWN || contacts.contains(next);
         if (next != Direction.DOWN) this.mob.resetFallDistance();
-        this.morphBox();
+        this.turnBox();
         this.checkStuck(want);
     }
 
@@ -515,30 +550,22 @@ public class WallClimbing {
         return best;
     }
 
+    /**
+     * Faces within {@link #REACH}: directions its oriented box can't move {@code REACH} without
+     * hitting a block. Blocks it only grazes side-on don't count (they don't stop it).
+     */
     private EnumSet<Direction> findContacts() {
         EnumSet<Direction> found = EnumSet.noneOf(Direction.class);
-        AABB box = this.mob.getBoundingBox();
+        OrientedBox box = this.getOrientedBox(this.mob.position());
+        List<AABB> solids = this.blockBoxes(box.enclosing().inflate(REACH));
+        if (solids.isEmpty()) return found;
         ClimbSettings settings = this.getSettings();
         for (Direction d : Direction.values()) {
             if (!settings.canClimbOn(d)) continue;
-            if (this.mob.level().getBlockCollisions(this.mob, probe(box, d, REACH)).iterator().hasNext()) {
-                found.add(d);
-            }
+            double distance = d.getAxisDirection().getStep() * REACH;
+            if (Math.abs(box.collideAlong(d.getAxis(), distance, solids)) < REACH - 1.0E-4) found.add(d);
         }
         return found;
-    }
-
-    /** The thin slab just past one face of the box. */
-    private static AABB probe(AABB b, Direction d, double reach) {
-        AABB in = b.deflate(EDGE);
-        return switch (d) {
-            case DOWN -> new AABB(in.minX, b.minY - reach, in.minZ, in.maxX, b.minY, in.maxZ);
-            case UP -> new AABB(in.minX, b.maxY, in.minZ, in.maxX, b.maxY + reach, in.maxZ);
-            case NORTH -> new AABB(in.minX, in.minY, b.minZ - reach, in.maxX, in.maxY, b.minZ);
-            case SOUTH -> new AABB(in.minX, in.minY, b.maxZ, in.maxX, in.maxY, b.maxZ + reach);
-            case WEST -> new AABB(b.minX - reach, in.minY, in.minZ, b.minX, in.maxY, in.maxZ);
-            case EAST -> new AABB(b.maxX, in.minY, in.minZ, b.maxX + reach, in.maxY, in.maxZ);
-        };
     }
 
     /**

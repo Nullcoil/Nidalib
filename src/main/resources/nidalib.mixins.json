@@ -12,6 +12,7 @@
 		"climbing.WallClimberEntityMixin",
 		"climbing.WallClimberLivingEntityMixin",
 		"climbing.WallClimberMobMixin",
+		"climbing.WallClimberPickMixin",
 		"climbing.WallClimberSpiderMixin"
 	],
 	"client": [
