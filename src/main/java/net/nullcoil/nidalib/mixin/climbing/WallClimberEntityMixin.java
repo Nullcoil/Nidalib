@@ -23,11 +23,14 @@ public abstract class WallClimberEntityMixin {
     @Shadow public double zo;
     @Shadow public boolean noPhysics;
 
-    /** No gravity while it's on a wall or ceiling. */
+    /**
+     * No gravity while it's climbing (it's held against its surface instead). Leaping it has
+     * gravity, even though it may already be turned onto the face it's leaping at.
+     */
     @Inject(method = "getGravity", at = @At("HEAD"), cancellable = true)
     private void nidalib$noGravityWhileClimbing(CallbackInfoReturnable<Double> cir) {
         WallClimbing climbing = WallClimbing.get((Entity) (Object) this);
-        if (climbing != null && climbing.isClimbing()) cir.setReturnValue(0.0);
+        if (climbing != null && climbing.body().isClimbing()) cir.setReturnValue(0.0);
     }
 
     /** Its bounding box is the axis-aligned box around its oriented box (see {@link WallClimbing#getOrientedBox}). */

@@ -15,8 +15,9 @@ import net.nullcoil.nidalib.climbing.WallClimberNavigation;
 import net.nullcoil.nidalib.climbing.WallClimbers;
 import net.nullcoil.nidalib.climbing.WallClimbing;
 import net.nullcoil.nidalib.climbing.WallClimbingHolder;
+import net.minecraft.world.phys.Vec3;
+import net.nullcoil.nidalib.climbing.Quat;
 import org.jetbrains.annotations.Nullable;
-import org.joml.Quaternionf;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
@@ -25,9 +26,9 @@ import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 /**
- * Wall climbing for any mob: the synced face it stands on (defined for every mob, since synced
- * data IDs are per class; it's one byte and only sent when it isn't the floor), plus the
- * climbing navigation and move control for mobs that can climb.
+ * Wall climbing for any mob: the synced climbing state (defined for every mob, since synced data
+ * IDs are per class; only sent once it changes from the default), plus the climbing navigation
+ * and move control for mobs that can climb.
  */
 @Mixin(Mob.class)
 public abstract class WallClimberMobMixin implements WallClimbingHolder {
@@ -35,6 +36,16 @@ public abstract class WallClimberMobMixin implements WallClimbingHolder {
     @Unique
     private static final EntityDataAccessor<Byte> NIDALIB$DATA_SURFACE =
             SynchedEntityData.defineId(Mob.class, EntityDataSerializers.BYTE);
+    /** Its up (unit; default straight up). */
+    @Unique
+    private static final EntityDataAccessor<Float> NIDALIB$DATA_NORMAL_X =
+            SynchedEntityData.defineId(Mob.class, EntityDataSerializers.FLOAT);
+    @Unique
+    private static final EntityDataAccessor<Float> NIDALIB$DATA_NORMAL_Y =
+            SynchedEntityData.defineId(Mob.class, EntityDataSerializers.FLOAT);
+    @Unique
+    private static final EntityDataAccessor<Float> NIDALIB$DATA_NORMAL_Z =
+            SynchedEntityData.defineId(Mob.class, EntityDataSerializers.FLOAT);
     /** How its oriented box is turned, as a quaternion (x, y, z, w; unturned = vanilla's box). */
     @Unique
     private static final EntityDataAccessor<Float> NIDALIB$DATA_ROT_X =
@@ -55,6 +66,9 @@ public abstract class WallClimberMobMixin implements WallClimbingHolder {
     @Unique
     private static final String NIDALIB$SURFACE_KEY = "nidalib:climb_surface";
 
+    @Unique
+    private static final String NIDALIB$NORMAL_KEY = "nidalib:climb_normal";
+
     @Shadow protected MoveControl<?> moveControl;
 
     @Unique private @Nullable WallClimbing nidalib$climbing;
@@ -66,8 +80,9 @@ public abstract class WallClimberMobMixin implements WallClimbingHolder {
             this.nidalib$climbingChecked = true;
             Mob self = (Mob) (Object) this;
             if (WallClimbers.canClimb(self)) {
-                this.nidalib$climbing = new WallClimbing(self, NIDALIB$DATA_SURFACE,
-                        NIDALIB$DATA_ROT_X, NIDALIB$DATA_ROT_Y, NIDALIB$DATA_ROT_Z, NIDALIB$DATA_ROT_W);
+                this.nidalib$climbing = new WallClimbing(self, new WallClimbing.SyncedData(NIDALIB$DATA_SURFACE,
+                        NIDALIB$DATA_NORMAL_X, NIDALIB$DATA_NORMAL_Y, NIDALIB$DATA_NORMAL_Z,
+                        NIDALIB$DATA_ROT_X, NIDALIB$DATA_ROT_Y, NIDALIB$DATA_ROT_Z, NIDALIB$DATA_ROT_W));
             }
         }
         return this.nidalib$climbing;
@@ -76,6 +91,9 @@ public abstract class WallClimberMobMixin implements WallClimbingHolder {
     @Inject(method = "defineSynchedData", at = @At("TAIL"))
     private void nidalib$defineSurface(SynchedEntityData.Builder builder, CallbackInfo ci) {
         builder.define(NIDALIB$DATA_SURFACE, (byte) 0);
+        builder.define(NIDALIB$DATA_NORMAL_X, 0.0F);
+        builder.define(NIDALIB$DATA_NORMAL_Y, 1.0F);
+        builder.define(NIDALIB$DATA_NORMAL_Z, 0.0F);
         builder.define(NIDALIB$DATA_ROT_X, 0.0F);
         builder.define(NIDALIB$DATA_ROT_Y, 0.0F);
         builder.define(NIDALIB$DATA_ROT_Z, 0.0F);
@@ -101,7 +119,7 @@ public abstract class WallClimberMobMixin implements WallClimbingHolder {
         }
     }
 
-    /** Saved so it reloads on its wall with its box turned as it was, instead of an upright box half inside the wall. */
+    /** Saved so it reloads on its wall, leaned and with its box turned as it was, instead of an upright box half inside the wall. */
     @Inject(method = "addAdditionalSaveData", at = @At("TAIL"))
     private void nidalib$saveSurface(ValueOutput output, CallbackInfo ci) {
         WallClimbing climbing = this.nidalib$getWallClimbing();
@@ -110,11 +128,15 @@ public abstract class WallClimberMobMixin implements WallClimbingHolder {
             output.putByte(NIDALIB$SURFACE_KEY, (byte) climbing.getSurface().get3DDataValue());
         }
         if (climbing.hasOrientedBox()) {
-            Quaternionf rotation = climbing.getBoxRotation();
-            output.putFloat(NIDALIB$ROT_KEY + "_x", rotation.x);
-            output.putFloat(NIDALIB$ROT_KEY + "_y", rotation.y);
-            output.putFloat(NIDALIB$ROT_KEY + "_z", rotation.z);
-            output.putFloat(NIDALIB$ROT_KEY + "_w", rotation.w);
+            Vec3 normal = climbing.getUp();
+            output.putFloat(NIDALIB$NORMAL_KEY + "_x", (float) normal.x);
+            output.putFloat(NIDALIB$NORMAL_KEY + "_y", (float) normal.y);
+            output.putFloat(NIDALIB$NORMAL_KEY + "_z", (float) normal.z);
+            Quat rotation = climbing.boxRotation();
+            output.putFloat(NIDALIB$ROT_KEY + "_x", (float) rotation.x());
+            output.putFloat(NIDALIB$ROT_KEY + "_y", (float) rotation.y());
+            output.putFloat(NIDALIB$ROT_KEY + "_z", (float) rotation.z());
+            output.putFloat(NIDALIB$ROT_KEY + "_w", (float) rotation.w());
         }
     }
 
@@ -124,17 +146,22 @@ public abstract class WallClimberMobMixin implements WallClimbingHolder {
         if (climbing != null) {
             // Low 3 bits: older versions also stored a flag above them
             Direction surface = Direction.from3DDataValue(input.getByteOr(NIDALIB$SURFACE_KEY, (byte) 0) & 7);
-            // Saves from before the oriented box have no rotation: it starts upright and turns from there
-            Quaternionf rotation = new Quaternionf(
+            // Older saves have no up or box rotation: up comes from the face, the box starts
+            // upright and turns from there
+            Vec3 normal = new Vec3(
+                    input.getFloatOr(NIDALIB$NORMAL_KEY + "_x", 0.0F),
+                    input.getFloatOr(NIDALIB$NORMAL_KEY + "_y", 0.0F),
+                    input.getFloatOr(NIDALIB$NORMAL_KEY + "_z", 0.0F));
+            Quat rotation = new Quat(
                     input.getFloatOr(NIDALIB$ROT_KEY + "_x", 0.0F),
                     input.getFloatOr(NIDALIB$ROT_KEY + "_y", 0.0F),
                     input.getFloatOr(NIDALIB$ROT_KEY + "_z", 0.0F),
                     input.getFloatOr(NIDALIB$ROT_KEY + "_w", 1.0F));
-            climbing.restore(surface, rotation);
+            climbing.restore(surface, normal, rotation);
         }
     }
 
-    /** After the look control: aim the head in the surface's frame instead of the world's. */
+    /** After the look control: aim the head in its frame instead of the world's. */
     @Inject(method = "serverAiStep", at = @At("TAIL"))
     private void nidalib$alignClimbingHead(CallbackInfo ci) {
         WallClimbing climbing = this.nidalib$getWallClimbing();

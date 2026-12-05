@@ -20,9 +20,12 @@ import java.util.Set;
  * @param tilt        whether the model (and its box) leans to follow uneven ground (steps, slopes, edges) on whatever face it's on
  * @param turnBox     whether its box turns with it (yaw) as well as tilting; off, the box only tilts onto its surface and the ground
  * @param suffocationFill share of its box's volume (0 to 1) that has to be inside suffocating blocks before it suffocates
+ * @param jumps       whether it leaps: across gaps (wall to wall, stepping stones), and at faces behind its back
+ *                    (floor to ceiling in a low space, wall to the wall opposite); how far comes from its jump strength
+ *                    attribute (see {@link Leaps}). Off, it also ignores jumps while climbing
  */
 public record ClimbSettings(Set<Direction> faces, double speedFactor, float pathCost, int stuckTicks, boolean tilt,
-                            boolean turnBox, double suffocationFill) {
+                            boolean turnBox, double suffocationFill, boolean jumps) {
     /** Walls only, half its walking speed: like a spider. */
     public static final ClimbSettings WALLS = builder().build();
     /** Walls and ceilings, half its walking speed. */
@@ -53,6 +56,7 @@ public record ClimbSettings(Set<Direction> faces, double speedFactor, float path
         private boolean tilt = true;
         private boolean turnBox = true;
         private double suffocationFill = 0.5;
+        private boolean jumps = true;
 
         private Builder() {
         }
@@ -108,13 +112,23 @@ public record ClimbSettings(Set<Direction> faces, double speedFactor, float path
             return this;
         }
 
+        /**
+         * Leap across gaps and at faces behind its back (default on). It can clear a gap as wide
+         * as it can jump high: about 1.25 blocks with vanilla's jump strength (0.42). Raise its
+         * {@code JUMP_STRENGTH} attribute to leap further. Off, it also ignores jumps while climbing.
+         */
+        public Builder jumps(boolean jumps) {
+            this.jumps = jumps;
+            return this;
+        }
+
         public ClimbSettings build() {
             EnumSet<Direction> faces = EnumSet.noneOf(Direction.class);
             if (this.walls) {
                 for (Direction d : Direction.Plane.HORIZONTAL) faces.add(d);
             }
             if (this.ceilings) faces.add(Direction.UP);
-            return new ClimbSettings(faces, this.speedFactor, this.pathCost, this.stuckTicks, this.tilt, this.turnBox, this.suffocationFill);
+            return new ClimbSettings(faces, this.speedFactor, this.pathCost, this.stuckTicks, this.tilt, this.turnBox, this.suffocationFill, this.jumps);
         }
     }
 }

@@ -155,7 +155,7 @@ public final class OrientedBox {
      * <p>Exact, not stepped. Moving in a straight line, its shadow on each separating axis slides
      * at a constant rate, so each axis gives the window of time the two overlap there; they touch
      * when every window is open at once. Like vanilla, boxes it's already inside don't stop it, so
-     * it can't get stuck in them.
+     * it can't get stuck in them, but they don't let it go deeper either.
      */
     public double collideAlong(Direction.Axis worldAxis, double distance, List<AABB> obstacles) {
         if (Math.abs(distance) < EPS) return 0.0;
@@ -186,12 +186,117 @@ public final class OrientedBox {
                     break;
                 }
             }
-            if (apart || exit <= 0 || enter >= 1) continue;
-            if (enter * Math.abs(distance) < -EPS) continue; // already inside it
+            // Overlapping for no time at all (touching, and moving off or along it): no hit
+            if (apart || exit * Math.abs(distance) <= EPS || enter >= 1) continue;
+            if (enter < 0.0) {
+                Vec3 out = this.pushOut(b);
+                if (out != null) {
+                    // Already inside it (a hair, from rounding): free to move out or along, not deeper
+                    if (distance * out.get(worldAxis) < 0.0) allowed = 0.0;
+                    continue;
+                }
+                // Only touching it (within rounding) and moving into it: stopped right here
+            }
             double here = Math.max(0.0, enter) * distance;
             if (Math.abs(here) < Math.abs(allowed)) allowed = here;
         }
         return allowed;
+    }
+
+    /**
+     * Where a straight move first touches something.
+     *
+     * @param fraction share of the move it gets through (0 to 1)
+     * @param normal   the face it touches, pointing back against the move (unit)
+     */
+    public record Hit(double fraction, Vec3 normal) {
+    }
+
+    /**
+     * Sweeps it along {@code motion} (any direction): the first obstacle it touches, or null if
+     * the whole move is clear. Same method as {@link #collideAlong}, and the touching face is the
+     * separating axis that closed last.
+     */
+    public @Nullable Hit sweep(Vec3 motion, List<AABB> obstacles) {
+        double length = motion.length();
+        if (length < EPS) return null;
+        Vec3[] axes = this.satAxes();
+        double best = 1.0;
+        Vec3 bestAxis = null;
+        for (AABB b : obstacles) {
+            double enter = Double.NEGATIVE_INFINITY;
+            double exit = Double.POSITIVE_INFINITY;
+            Vec3 enterAxis = null;
+            Vec3 d = this.center.subtract(middle(b));
+            boolean apart = false;
+            for (Vec3 l : axes) {
+                double p = d.dot(l);
+                double r = this.radius(l) + radius(b, l);
+                double v = motion.dot(l);
+                if (Math.abs(v) < 1.0E-12) {
+                    if (Math.abs(p) >= r - EPS) {
+                        apart = true;
+                        break;
+                    }
+                    continue;
+                }
+                double t1 = (-r - p) / v;
+                double t2 = (r - p) / v;
+                double in = Math.min(t1, t2);
+                if (in > enter) {
+                    enter = in;
+                    enterAxis = l;
+                }
+                exit = Math.min(exit, Math.max(t1, t2));
+                if (enter >= exit) {
+                    apart = true;
+                    break;
+                }
+            }
+            // Overlapping for no time at all (touching, and moving off or along it): no hit
+            if (apart || enterAxis == null || exit * length <= EPS || enter >= best) continue;
+            if (enter < 0.0) {
+                Vec3 out = this.pushOut(b);
+                if (out != null) {
+                    // Already inside it (a hair, from rounding): free to move out or along, not deeper
+                    if (motion.dot(out) < 0.0) {
+                        best = 0.0;
+                        bestAxis = out.normalize();
+                    }
+                    continue;
+                }
+                // Only touching it (within rounding) and moving into it: stopped right here
+            }
+            best = Math.max(0.0, enter);
+            bestAxis = enterAxis;
+        }
+        if (bestAxis == null) return null;
+        Vec3 normal = bestAxis.dot(motion) > 0 ? bestAxis.scale(-1.0) : bestAxis;
+        return new Hit(best, normal);
+    }
+
+    /**
+     * How far it actually moves, sliding along whatever it touches (up to four contacts: a face,
+     * the crease between two, the corner of three). Unlike moving one world axis at a time, this
+     * slides along tilted contacts, such as its own tilted underside resting on an edge.
+     */
+    public Vec3 collideAndSlide(Vec3 motion, List<AABB> obstacles) {
+        Vec3 remaining = motion;
+        Vec3 total = Vec3.ZERO;
+        OrientedBox box = this;
+        for (int i = 0; i < 4 && remaining.lengthSqr() > EPS * EPS; i++) {
+            Hit hit = box.sweep(remaining, obstacles);
+            if (hit == null) {
+                total = total.add(remaining);
+                break;
+            }
+            Vec3 step = remaining.scale(hit.fraction());
+            total = total.add(step);
+            box = box.move(step);
+            Vec3 rest = remaining.scale(1.0 - hit.fraction());
+            remaining = rest.subtract(hit.normal().scale(rest.dot(hit.normal())));
+        }
+        return total;
     }
 
     /** Vanilla's order (Y, then the bigger of X and Z, then the other): how far it actually moves. */

@@ -23,14 +23,16 @@ public abstract class WallClimberRendererMixin {
         boolean rotated = climbing != null && climbing.hasRenderRotation();
         climbState.nidalib$setClimbRotated(rotated);
         if (rotated) {
-            climbing.getRenderPose(partialTick, climbState.nidalib$getClimbRotation(), climbState.nidalib$getClimbOffset());
+            // Vanilla has set the body yaw it'll turn the model by; the climb rotation undoes it
+            climbing.getRenderPose(partialTick, state.bodyRot, climbState.nidalib$getClimbRotation(), climbState.nidalib$getClimbOffset());
         }
     }
 
     /**
-     * Before vanilla's body yaw: move the pivot to the face it's standing on and turn the model
-     * so that face is its floor. Vanilla's yaw (and anything a subclass adds after calling
-     * super) then happens in the surface's frame.
+     * Before vanilla's body yaw: move the pivot to the middle of its box and turn the model by
+     * its whole climbing rotation, undoing the yaw vanilla is about to add (see
+     * {@link WallClimbing#getRenderPose}). Anything a subclass adds after calling super happens
+     * in the model's own frame, as usual.
      */
     @Inject(
             method = "setupRotations(Lnet/minecraft/client/renderer/entity/state/LivingEntityRenderState;Lcom/mojang/blaze3d/vertex/PoseStack;FF)V",

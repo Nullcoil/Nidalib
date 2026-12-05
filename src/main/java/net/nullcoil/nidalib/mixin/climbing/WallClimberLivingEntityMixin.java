@@ -1,6 +1,7 @@
 package net.nullcoil.nidalib.mixin.climbing;
 
 import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.entity.ai.attributes.Attributes;
 import net.nullcoil.nidalib.climbing.WallClimbing;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
@@ -36,6 +37,21 @@ public abstract class WallClimberLivingEntityMixin {
         if (includeHeight) return true;
         WallClimbing climbing = WallClimbing.get((LivingEntity) (Object) this);
         return climbing != null && climbing.isClimbing();
+    }
+
+    /**
+     * A jump while climbing goes straight off its surface (its up), not straight up in the world;
+     * if it doesn't jump ({@link net.nullcoil.nidalib.climbing.ClimbSettings#jumps}), it doesn't.
+     * Matched by name only.
+     */
+    @Inject(method = "jumpFromGround", at = @At("HEAD"), cancellable = true)
+    private void nidalib$jumpOffSurface(CallbackInfo ci) {
+        LivingEntity self = (LivingEntity) (Object) this;
+        WallClimbing climbing = WallClimbing.get(self);
+        if (climbing != null && climbing.body().isClimbing()) {
+            climbing.body().jump(self.getAttributeValue(Attributes.JUMP_STRENGTH));
+            ci.cancel();
+        }
     }
 
     /** Client: ease the model toward its surface. */

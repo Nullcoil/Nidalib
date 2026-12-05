@@ -10,10 +10,13 @@ import net.minecraft.world.level.pathfinder.Node;
 import net.minecraft.world.level.pathfinder.Path;
 import net.minecraft.world.level.pathfinder.PathFinder;
 import net.minecraft.world.phys.Vec3;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * Navigation for mobs that can climb (see {@link WallClimbers}; Nidalib puts it on them automatically): paths go over floors, up walls and (if allowed) across
- * ceilings, and it keeps following them while it's off the ground.
+ * ceilings, and it keeps following them while it's off the ground. It also works out which face
+ * each spot of the path is meant to be walked on ({@link PathSides}) and tells the climber the
+ * next one ({@link #getWantedFace}): that's what starts and ends climbs.
  *
  * <p>Unlike vanilla's {@code WallClimberNavigation} (spiders), which paths along the ground and
  * just climbs whatever it bumps into, this one plans the climb. It extends
@@ -21,8 +24,56 @@ import net.minecraft.world.phys.Vec3;
  * to the ground below it, which would make spots on walls unreachable.
  */
 public class WallClimberNavigation extends PathNavigation {
+    private @Nullable Path sidesFor;
+    private Direction[] sides = new Direction[0];
+
     public WallClimberNavigation(Mob mob, Level level) {
         super(mob, level);
+    }
+
+    /** The face the path wants it on at its next spot, or null with no path. */
+    public @Nullable Direction getWantedFace() {
+        Path path = this.path;
+        if (path == null || path.isDone()) return null;
+        if (path != this.sidesFor) {
+            this.sidesFor = path;
+            this.sides = this.computeSides(path);
+        }
+        int next = path.getNextNodeIndex();
+        return next >= 0 && next < this.sides.length ? this.sides[next] : null;
+    }
+
+    /** Whether the step to its next spot is a leap (the spots are 2 or more blocks apart). */
+    public boolean isLeapStep() {
+        Path path = this.path;
+        if (path == null || path.isDone()) return false;
+        int next = path.getNextNodeIndex();
+        if (next <= 0 || next >= path.getNodeCount()) return false;
+        Node a = path.getNode(next - 1), b = path.getNode(next);
+        return Math.max(Math.abs(b.x - a.x), Math.max(Math.abs(b.y - a.y), Math.abs(b.z - a.z))) >= 2;
+    }
+
+    private Direction[] computeSides(Path path) {
+        ClimbSettings settings = WallClimbers.get(this.mob);
+        int count = path.getNodeCount();
+        if (settings == null || count == 0) return new Direction[0];
+        int w = Mth.floor(this.mob.getBbWidth() + 1.0F);
+        int h = Mth.floor(this.mob.getBbHeight() + 1.0F);
+        BlockPos.MutableBlockPos scratch = new BlockPos.MutableBlockPos();
+        PathSides.Solid solid = (x, y, z) -> {
+            scratch.set(x, y, z);
+            return !this.level.getBlockState(scratch).getCollisionShape(this.level, scratch).isEmpty();
+        };
+        int[] masks = new int[count];
+        int[][] steps = new int[count][];
+        for (int i = 0; i < count; i++) {
+            Node node = path.getNode(i);
+            masks[i] = PathSides.supportMask(solid, node.x, node.y, node.z, w, h, w, settings::canClimbOn);
+            Node from = i + 1 < count ? node : path.getNode(Math.max(0, i - 1));
+            Node to = i + 1 < count ? path.getNode(i + 1) : node;
+            steps[i] = new int[]{to.x - from.x, to.y - from.y, to.z - from.z};
+        }
+        return PathSides.choose(masks, steps);
     }
 
     @Override
@@ -32,9 +83,10 @@ public class WallClimberNavigation extends PathNavigation {
         return new PathFinder(this.nodeEvaluator, maxVisitedNodes);
     }
 
+    /** Climbing, and not in the air on a leap (it follows the path again once it lands or grabs). */
     private boolean isClimbing() {
         WallClimbing climbing = WallClimbing.get(this.mob);
-        return climbing != null && climbing.isClimbing();
+        return climbing != null && climbing.isClimbing() && !climbing.isLeaping();
     }
 
     @Override
@@ -62,9 +114,10 @@ public class WallClimberNavigation extends PathNavigation {
         return false;
     }
 
+    /** It can walk (vanilla uses this to decide whether floor paths make sense at all). */
     @Override
     public boolean canNavigateGround() {
-        return true; // I assume this would be always true but idk
+        return true;
     }
 
     @Override
