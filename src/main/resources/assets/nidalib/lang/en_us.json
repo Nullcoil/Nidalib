@@ -10,5 +10,8 @@
   "nidalib.config.shader_blend": "Shader Blending: %s",
   "nidalib.config.shader_blend.dither": "Dithering",
   "nidalib.config.shader_blend.pre_blend": "Pre-Blend",
-  "nidalib.config.shader_blend.tooltip": "How lava blends at biome borders while shaders are on. Dithering: a pixel pattern of the hotter color. Pre-Blend: the two colors mixed smoothly. Without shaders, lava always blends normally. Changing it reloads resources."
+  "nidalib.config.shader_blend.tooltip": "How lava blends at biome borders while shaders are on. Dithering: a pixel pattern of the hotter color. Pre-Blend: the two colors mixed smoothly. Without shaders, lava always blends normally. Changing it reloads resources.",
+
+  "tag.block.nidalib.slippery": "Slippery",
+  "tag.item.nidalib.slippery":  "Slippery"
 }
